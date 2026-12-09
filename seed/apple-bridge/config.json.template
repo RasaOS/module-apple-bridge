@@ -1,0 +1,37 @@
+{
+  "schema": "rasa.module.apple-bridge/1",
+  "sources": {
+    "messages": {
+      "enabled": false,
+      "db": "~/Library/Messages/chat.db"
+    },
+    "contacts": {
+      "enabled": false,
+      "dir": "~/Library/Application Support/AddressBook"
+    },
+    "calendar": {
+      "enabled": false,
+      "db": "~/Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb",
+      "days_back": 30,
+      "days_ahead": 180,
+      "calendars": []
+    },
+    "mail": {
+      "enabled": false,
+      "root": "~/Library/Mail",
+      "accounts_db": "~/Library/Accounts/Accounts4.sqlite",
+      "accounts": [],
+      "days_back": 30
+    }
+  },
+  "actions": {
+    "messages_send": false,
+    "mail_send_accounts": [],
+    "calendar_write": []
+  },
+  "watch": {
+    "interval_seconds": 1.5,
+    "max_backoff_seconds": 60,
+    "backlog_limit": 200
+  }
+}

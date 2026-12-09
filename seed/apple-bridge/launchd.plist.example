@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  apple-bridge watcher under launchd. Copy to ~/Library/LaunchAgents/<label>.plist,
+  replace the two placeholders, then: launchctl load -w ~/Library/LaunchAgents/<label>.plist
+
+  INTERPRETER: the REAL path of the python3 that runs the bridge, symlinks resolved
+  (run `.claude/bin/apple-bridge doctor` and copy its "interpreter" line). Full Disk
+  Access and Automation are granted to exactly this binary — not to Terminal, not to
+  the project. /usr/bin/python3 is a shim: grant the interpreter it resolves to.
+  A Node host embedding this module grants its `node` binary the same way.
+
+  PROJECT: the absolute path of the project this module is installed in.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.rasaos.apple-bridge.watch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__INTERPRETER__</string>
+    <string>__PROJECT__/.claude/bin/apple-bridge</string>
+    <string>watch</string>
+    <string>--root</string>
+    <string>__PROJECT__</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>RASA_ACTOR</key>
+    <string>apple-bridge</string>
+  </dict>
+  <key>StandardErrorPath</key>
+  <string>__PROJECT__/apple-bridge/watch.log</string>
+</dict>
+</plist>

@@ -1,0 +1,712 @@
+#!/usr/bin/env python3
+"""
+bin/check-manifest — the release gate for rasa.module.apple-bridge.
+
+Run it before every version bump. It exits 0 only when the Element is
+shippable. Checks 1-8 and 12-13 are the rasa.module.tasks v1.0.0 gate as the
+records-family modules carry it (helpers copied verbatim from
+rasa.module.messages); 9-11 belong to this module:
+
+  1. coverage        every file under content/ + seed/ is registered in rasa.json
+  2. dangling        every rasa.json `from` points at a path that exists
+  3. schema          rasa.json validates (canonical validator if reachable,
+                     else the inline structural checks)
+  4. policy          every `policy` is a canon §7 value legal for its section
+  5. destinations    every `to` is relative, `..`-free and unique
+  6. from-kind       a directory-mirror `from` is a directory; others are files
+  7. versions        VERSION == rasa.json#version == top CHANGELOG heading ==
+                     README version line == the package VERSION
+  8. vocabulary      no canon ELEMENT_CONTRACT §8 forbidden term, repo-wide
+  9. boundary        no network import anywhere under content/bin/; a process
+                     (subprocess) only in applescript.py (osascript) and
+                     sink.py (the record modules' own programs); sqlite3
+                     opened only in appledb.py (AB-01, AB-06)
+ 10. personal        nothing personal ships: no phone number outside the
+                     reserved 555-01xx fiction range, no email outside the
+                     example domains, no owner/organisation/app names or
+                     home paths from the code this was generalized from (AB-10)
+ 11. argv-only       every AppleScript in the package is an `on run argv`
+                     handler (AB-06)
+ 12. executables     the program is executable; no bytecode ships
+ 13. tests           the unittest suite passes (fixture databases only, plus an
+                     install smoke into a scratch project)
+
+The engineering-token "hard rule" of the records-family gates is not carried:
+it exists so a firm, a clinic or a novelist never meets stack words in what
+installs, and a bridge to SQLite databases and AppleScript cannot honestly
+avoid naming them.
+
+Pure Python 3 standard library.
+Usage:  bin/check-manifest [--quiet] [--no-tests]
+Exit:   0 = shippable, 1 = one or more problems, 2 = the gate could not run.
+"""
+
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import sys
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MANIFEST_PATH = os.path.join(REPO_ROOT, "rasa.json")
+
+# ── this module ─────────────────────────────────────────────────────────────
+CLI = "apple-bridge"
+PACKAGE = "content/bin/rasa_apple_bridge"
+RULES = "content/apple-bridge-rules.md"
+
+# ── canon constants ─────────────────────────────────────────────────────────
+
+# canon ELEMENT_CONTRACT §7. Adding a value here is a canon-level event.
+POLICIES = ("directory-mirror", "file-replace", "opt-in",
+            "skip-if-exists", "init-only-with-sha")
+# §7's "When" column: which policies are legal in which install section.
+SECTION_POLICIES = {
+    "element": ("directory-mirror", "file-replace", "opt-in"),
+    "seed": ("skip-if-exists", "init-only-with-sha"),
+}
+# The policies whose `from` must be a directory. Everything else: a file.
+DIRECTORY_POLICIES = ("directory-mirror",)
+
+KINDS = ("domain", "orchestrator", "module", "core", "kernel",  # orchestrator: retained for pre-SA-023 Elements not yet migrated
+         "frontend", "recipe", "tenant")
+TIERS = ("Free", "Pro", "Enterprise")
+# Canon SA-023 (absorbed 2026-07-09) folded the `orchestrator` kind into
+# `tenant`: eight kinds became seven, and a module now mounts into a tenant or
+# a domain. ELEMENT_CONTRACT §6 upstream reads *subset of ["domain","tenant"]
+# (v1.4+, was ["domain","orchestrator"])*, and RasaOS/schema ships that enum.
+#
+# This inline table is only a FALLBACK for when the schema repo is not on the
+# machine. It drifted once already — written from a stale checkout, it then
+# contradicted the canonical validator it was meant to stand in for, which is
+# the exact failure mode a hardcoded copy invites. When they disagree, the
+# canonical validator is right and this list is stale.
+PARENT_KINDS = ("domain", "tenant")
+
+SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)"
+    r"(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
+    r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$")
+NAME_FIRST_PARTY_RE = re.compile(
+    r"^rasa\.(domain|orchestrator|module|core|kernel|frontend|recipe|tenant)\..+$")
+NAME_TENANT_RE = re.compile(r"^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)*\.tenant\..+$")
+CAPABILITY_RE = re.compile(r"^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)*$")
+PERMISSION_RE = re.compile(r"^[a-z][a-z0-9-]*:[a-z][a-z0-9-]*$")
+
+TOP_LEVEL_KEYS = {
+    "$schema", "contract_version", "name", "version", "kind", "aliases",
+    "description", "source", "tier", "capabilities", "permissions",
+    "requires", "provides", "accepts_attachments", "rasa", "element",
+    "seed", "scaffold", "tenant",
+}
+REQUIRED_KEYS = ("$schema", "contract_version", "name", "version", "kind")
+
+# ── the two token tables ────────────────────────────────────────────────────
+
+
+def word(stem):
+    """A whole-word pattern: not glued to a letter, digit, underscore or dash."""
+    return r"(?<![A-Za-z0-9_-])(?:" + stem + r")(?![A-Za-z0-9_-])"
+
+
+# canon ELEMENT_CONTRACT §8 — the vocabulary lock. Repo-wide.
+VOCABULARY = (
+    ("kit", word("kit"), re.I),
+    ("MANIFEST.json", r"MANIFEST\.json", re.I),
+    ("bootstrap/", word("bootstrap") + r"/", re.I),
+    ("foundation.json", word("foundation\\.json"), re.I),
+    ("manifest contract", r"manifest[ \t]+contract", re.I),
+)
+
+# ── the allowlist ───────────────────────────────────────────────────────────
+# (path glob, token or "*", reason). A hit matching a row is reported as
+# ALLOWED instead of failing. Every row needs a reason a reviewer can weigh.
+ALLOWLIST = (
+    ("bin/check-manifest", "*",
+     "this file IS the scanner: the token tables are the rule, not a violation of it"),
+)
+
+# Repo-relative paths never scanned at all (third-party text we do not own).
+SCAN_SKIP = ("LICENSE",)
+
+# ── small helpers ───────────────────────────────────────────────────────────
+
+CRUFT = (".DS_Store", "._*", "*.swp", "*.swo", "*.pyc")
+
+
+def is_cruft(name):
+    return any(fnmatch.fnmatch(name, pat) for pat in CRUFT)
+
+
+def repo_inventory():
+    """Every file in the Element, repo-relative, and how it was found.
+
+    The union of what version control tracks and what is actually on disk.
+    The tracked list alone was the old gap: a file that is present but not
+    yet tracked is invisible to it, and `directory-mirror` will nonetheless
+    install that file into every consumer. The walk alone would miss a
+    tracked file someone deleted without updating the manifest. Take both,
+    and work without either one being available.
+    """
+    # Pruning EVERY hidden directory was a hole: `directory-mirror` is
+    # shutil.copytree, which copies hidden subdirectories happily, so a
+    # `content/task-templates/.hidden/leak.md` shipped to every consumer while
+    # being invisible to both the coverage check and the hard-rule scan — the
+    # gate printed "Shippable". Verified by reproduction. Under content/ and
+    # seed/ — the only trees that actually ship — nothing is pruned but the
+    # named tooling dirs. Elsewhere the broad hidden-prune still applies, so
+    # .git, worktrees and virtualenvs stay out of the walk.
+    NEVER_WALK = ("node_modules", "__pycache__", ".git")
+    SHIPPED_ROOTS = (os.path.join(REPO_ROOT, "content"), os.path.join(REPO_ROOT, "seed"))
+
+    walked = []
+    for dirpath, dirnames, filenames in os.walk(REPO_ROOT):
+        in_shipped = any(dirpath == r or dirpath.startswith(r + os.sep)
+                         for r in SHIPPED_ROOTS)
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in NEVER_WALK and (in_shipped or not d.startswith("."))
+        )
+        for name in sorted(filenames):
+            if is_cruft(name):
+                continue
+            full = os.path.join(dirpath, name)
+            walked.append(os.path.relpath(full, REPO_ROOT))
+
+    tracked = []
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", REPO_ROOT, "ls-files", "-z"],
+            stderr=subprocess.DEVNULL)
+        tracked = [p for p in out.decode("utf-8").split("\0")
+                   if p and not is_cruft(os.path.basename(p))]
+    except (OSError, subprocess.CalledProcessError, UnicodeDecodeError):
+        pass
+
+    if tracked:
+        source = "%d on disk ∪ %d tracked" % (len(walked), len(tracked))
+    else:
+        source = "%d on disk (no version control available)" % len(walked)
+    return sorted(set(walked) | set(tracked)), source
+
+
+SCAN_CAP = 8 * 1024 * 1024
+
+# Files a token scan could not read. A BINARY file is a legitimate skip — there
+# are no source tokens in a PNG. A file that is oversized or not valid UTF-8 is
+# NOT: it ships, a reader will read it, and the gate simply cannot see inside.
+# Skipping those silently made "N files scanned" a lie and left the hard rule
+# bypassable by a single oversized file, so they are collected and failed on.
+UNSCANNABLE = []
+
+
+def read_text(rel, record_unscannable=False):
+    """File contents as text, or None when it cannot be scanned.
+
+    With record_unscannable=True, anything skipped for a reason OTHER than
+    being binary is appended to UNSCANNABLE so the caller can fail on it.
+    """
+    full = os.path.join(REPO_ROOT, rel)
+
+    def skip(reason):
+        if record_unscannable:
+            UNSCANNABLE.append((rel, reason))
+        return None
+
+    try:
+        size = os.path.getsize(full)
+        if size > SCAN_CAP:
+            return skip("%.1f MB exceeds the %d MB scan cap"
+                        % (size / 1048576.0, SCAN_CAP // 1048576))
+        with open(full, "rb") as handle:
+            raw = handle.read()
+    except OSError as exc:
+        return skip("unreadable (%s)" % (exc.strerror or exc))
+    if b"\0" in raw:
+        return None  # binary: genuinely nothing for a token scan to find
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return skip("not valid UTF-8")
+
+
+def allowed(rel, token):
+    for glob, tok, reason in ALLOWLIST:
+        if fnmatch.fnmatch(rel, glob) and tok in ("*", token):
+            return reason
+    return None
+
+
+def scan(paths, table):
+    """Run a token table over paths. Returns (hits, allowed_hits)."""
+    compiled = [(name, re.compile(pat, flags)) for name, pat, flags in table]
+    hits, allows = [], []
+    for rel in paths:
+        if rel in SCAN_SKIP:
+            continue
+        text = read_text(rel, record_unscannable=True)
+        if text is None:
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for name, rx in compiled:
+                if rx.search(line):
+                    reason = allowed(rel, name)
+                    record = (rel, lineno, name, line.strip()[:90])
+                    (allows if reason else hits).append(record)
+    return hits, allows
+
+
+# ── the inline schema checks (used when the canonical validator is absent) ──
+
+def inline_schema_checks(manifest):
+    """The subset of rasa.schema.v1.json a stdlib script can enforce.
+
+    Deliberately conservative: it must never fail a manifest the real
+    validator accepts. Its job is to make the schema check meaningful when
+    the schema repo is not on this machine, not to replace it.
+    """
+    bad = []
+
+    def err(msg):
+        bad.append(msg)
+
+    for key in REQUIRED_KEYS:
+        if key not in manifest:
+            err("required top-level key missing: %s" % key)
+    for key in manifest:
+        if key not in TOP_LEVEL_KEYS:
+            err("unknown top-level key (schema forbids additional properties): %s" % key)
+
+    kind = manifest.get("kind")
+    if kind is not None and kind not in KINDS:
+        err("kind %r is not one of the eight canon kinds" % (kind,))
+
+    name = manifest.get("name")
+    if isinstance(name, str):
+        if not (NAME_FIRST_PARTY_RE.match(name)
+                or name in ("rasa.core", "rasa.kernel")
+                or NAME_TENANT_RE.match(name)):
+            err("name %r matches none of the three ElementName forms" % name)
+        if isinstance(kind, str) and NAME_FIRST_PARTY_RE.match(name):
+            if name.split(".")[1] != kind:
+                err("name %r and kind %r disagree" % (name, kind))
+    elif name is not None:
+        err("name must be a string")
+
+    for key in ("version", "contract_version"):
+        value = manifest.get(key)
+        if value is not None and not (isinstance(value, str) and SEMVER_RE.match(value)):
+            err("%s %r is not semver" % (key, value))
+
+    tier = manifest.get("tier")
+    if tier is not None and tier not in TIERS:
+        err("tier %r is not one of %s" % (tier, ", ".join(TIERS)))
+
+    for cap in manifest.get("capabilities", []) or []:
+        if not (isinstance(cap, str) and CAPABILITY_RE.match(cap)):
+            err("capability %r is not a dotted lowercase capability name" % (cap,))
+
+    perms = manifest.get("permissions", []) or []
+    for perm in perms:
+        if not (isinstance(perm, str) and PERMISSION_RE.match(perm)):
+            err("permission %r is not in ns:verb form" % (perm,))
+    if len(set(perms)) != len(perms):
+        err("permissions[] contains duplicates (schema requires uniqueItems)")
+
+    requires = manifest.get("requires", {}) or {}
+    if not isinstance(requires, dict):
+        err("requires must be an object")
+    else:
+        for key in requires:
+            if key not in ("parent_kind", "elements"):
+                err("requires.%s is not a schema-known key" % key)
+        parent_kind = requires.get("parent_kind")
+        if parent_kind is not None:
+            if kind != "module":
+                err("requires.parent_kind is module-kind only (this kind is %r)" % (kind,))
+            if not isinstance(parent_kind, list):
+                err("requires.parent_kind must be an array")
+            else:
+                for value in parent_kind:
+                    if value not in PARENT_KINDS:
+                        err("requires.parent_kind %r is not one of %s"
+                            % (value, ", ".join(PARENT_KINDS)))
+                if len(set(parent_kind)) != len(parent_kind):
+                    err("requires.parent_kind contains duplicates")
+
+    source = manifest.get("source", {}) or {}
+    if isinstance(source, dict):
+        for key in source:
+            if key not in ("repo", "branch", "tag", "commit"):
+                err("source.%s is not a schema-known key" % key)
+
+    scaffold = manifest.get("scaffold", {}) or {}
+    if isinstance(scaffold, dict):
+        for key in scaffold:
+            if key not in ("description", "directories"):
+                err("scaffold.%s is not a schema-known key" % key)
+
+    for section in ("element", "seed"):
+        block = manifest.get(section)
+        if block is None:
+            continue
+        if not isinstance(block, dict):
+            err("%s must be an object" % section)
+            continue
+        for index, entry in enumerate(block.get("files", []) or []):
+            where = "%s.files[%d]" % (section, index)
+            if not isinstance(entry, dict):
+                err("%s is not an object" % where)
+                continue
+            for key in ("from", "to", "policy"):
+                if key not in entry:
+                    err("%s is missing required key %r" % (where, key))
+            for key in entry:
+                if key not in ("from", "to", "policy", "note"):
+                    err("%s has key %r (schema forbids additional properties)"
+                        % (where, key))
+    return bad
+
+
+def find_schema_dir():
+    """Locate the RasaOS/schema sibling: $RASA_SCHEMA_DIR, else walk upward."""
+    env = os.environ.get("RASA_SCHEMA_DIR")
+    if env and os.path.isfile(os.path.join(env, "rasa.schema.v1.json")):
+        return env
+    here = REPO_ROOT
+    while True:
+        candidate = os.path.join(here, "schema")
+        if os.path.isfile(os.path.join(candidate, "rasa.schema.v1.json")):
+            return candidate
+        parent = os.path.dirname(here)
+        if parent == here:
+            return None
+        here = parent
+
+
+def run_canonical_validator():
+    """(ok, detail) from schema/bin/validate, or (None, why) when unavailable.
+
+    Never raises, never blocks: a missing schema repo, a missing jsonschema
+    dependency, or a validator that will not start all degrade to None.
+    """
+    schema_dir = find_schema_dir()
+    if not schema_dir:
+        return None, "no RasaOS/schema sibling found (set $RASA_SCHEMA_DIR to point at one)"
+    validate = os.path.join(schema_dir, "bin", "validate")
+    if not os.path.isfile(validate):
+        return None, "%s has no bin/validate" % schema_dir
+
+    interpreters = [
+        os.path.join(schema_dir, ".venv", "bin", "python3"),
+        os.path.join(schema_dir, "venv", "bin", "python3"),
+        sys.executable or "python3",
+    ]
+    last = "no interpreter with jsonschema available"
+    for interpreter in interpreters:
+        if not (interpreter == sys.executable or os.path.isfile(interpreter)):
+            continue
+        try:
+            proc = subprocess.run(
+                [interpreter, validate, MANIFEST_PATH],
+                cwd=schema_dir, capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.SubprocessError) as exc:
+            last = "could not run %s (%s)" % (validate, exc)
+            continue
+        output = (proc.stdout or "") + (proc.stderr or "")
+        if proc.returncode == 2 and "jsonschema" in output:
+            last = "jsonschema not installed for %s" % interpreter
+            continue
+        return proc.returncode == 0, output.strip() or ("exit %d" % proc.returncode)
+    return None, last
+
+
+
+# ── this module's checks (9-11) ────────────────────────────────────────────
+
+NETWORK_IMPORTS = re.compile(
+    r"^\s*(?:import|from)\s+(socket|smtplib|urllib(?!\.parse\b)|urllib2|urllib3|http|httplib|"
+    r"ftplib|imaplib|poplib|nntplib|telnetlib|ssl|asyncio|xmlrpc|requests|webbrowser)\b", re.M)
+PROCESS_IMPORTS = re.compile(r"^\s*(?:import|from)\s+(subprocess|multiprocessing)\b|"
+                             r"\bos\.(?:system|popen|exec\w*|spawn\w*|fork)\s*\(", re.M)
+SQLITE_CONNECT = re.compile(r"\bsqlite3\.connect\s*\(")
+PROCESS_ALLOWED = ("applescript.py", "sink.py")
+SQLITE_ALLOWED = ("appledb.py",)
+
+# AB-10. What the code this was generalized from could leak: its owner, its
+# organisation, its app, its machine. Case-sensitive where the token is a
+# proper noun; whole words throughout.
+PERSONAL_TOKENS = (
+    ("owner name", word(r"Chazz|ChazzCoin|Chazzcoin|Romeo|ckrphone|charleskromeo"), 0),
+    ("organisation", word(r"VSI|rAI"), 0),
+    ("source app", word(r"galt|galt-messages|Life-Galt|GALT_[A-Z_]+"), re.I),
+    ("home path", r"/Users/[A-Za-z0-9._-]+|/Volumes/[A-Za-z0-9._-]+|ai-router", 0),
+)
+PHONE_RX = re.compile(r"(?<![\w.:/-])\+?1?[ .-]?\(?(\d{3})\)?[ .-]?(\d{3})[ .-]?(\d{4})(?![\w-])")
+EMAIL_RX = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
+EMAIL_OK = re.compile(r"(?:^|\.)(?:example\.(?:org|com|net)|example|invalid|test|rasa\.local)$",
+                      re.I)
+APPLESCRIPT_RX = re.compile(r"\bon run\b")
+
+
+def boundary_checks(report, paths):
+    problems = []
+    py = [p for p in paths if p.startswith("content/bin/") and
+          (p.endswith(".py") or p == "content/bin/" + CLI)]
+    for rel in py:
+        text = read_text(rel) or ""
+        base = os.path.basename(rel)
+        for m in NETWORK_IMPORTS.finditer(text):
+            problems.append("%s imports %s — the bridge opens no network connection"
+                            % (rel, m.group(1)))
+        if base not in PROCESS_ALLOWED and PROCESS_IMPORTS.search(text):
+            problems.append("%s starts a process; only %s may" % (rel, " and ".join(PROCESS_ALLOWED)))
+        if base not in SQLITE_ALLOWED and SQLITE_CONNECT.search(text):
+            problems.append("%s calls sqlite3.connect; Apple databases open only through "
+                            "appledb.open_ro (AB-01)" % rel)
+    report.check("boundary      no network; processes only in %s; sqlite only in %s"
+                 % ("/".join(PROCESS_ALLOWED), "/".join(SQLITE_ALLOWED)), problems,
+                 note="%d program files" % len(py))
+
+    # 10. personal content, repo-wide (tests and fixtures included: they ship in the repo)
+    del UNSCANNABLE[:]
+    hits, allows = scan(paths, PERSONAL_TOKENS)
+    found = ["%s:%d  %s  |  %s" % h for h in hits]
+    for rel in paths:
+        if rel in SCAN_SKIP or allowed(rel, "*"):
+            continue
+        text = read_text(rel, record_unscannable=True)
+        if text is None:
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for m in PHONE_RX.finditer(line):
+                # fiction: the 555 area code (unassigned), or the reserved 555-0100..0199
+                if not (m.group(1) == "555" or (m.group(2) == "555" and m.group(3).startswith("01"))):
+                    found.append("%s:%d  phone number outside the 555 fiction ranges  |  %s"
+                                 % (rel, lineno, m.group(0)))
+            for m in EMAIL_RX.finditer(line):
+                if not EMAIL_OK.search(m.group(1)):
+                    found.append("%s:%d  email outside the example domains  |  %s"
+                                 % (rel, lineno, m.group(0)))
+    found += ["%s — could not be scanned: %s" % u for u in UNSCANNABLE]
+    report.check("personal      nothing personal anywhere in the repo (AB-10)", found,
+                 note="%d files scanned" % len(paths))
+
+    # 11. argv-only AppleScript
+    argv_problems = []
+    for rel in py:
+        text = read_text(rel) or ""
+        for m in re.finditer(r"on run(?!\s+argv)\b", text):
+            line = text.count("\n", 0, m.start()) + 1
+            argv_problems.append("%s:%d — an AppleScript handler that does not take argv" % (rel, line))
+    report.check("argv-only     every AppleScript is an `on run argv` handler (AB-06)",
+                 argv_problems)
+
+
+def check_executables(report):
+    problems = []
+    full = os.path.join(REPO_ROOT, "content", "bin", CLI)
+    if not os.path.isfile(full):
+        problems.append("content/bin/%s is missing" % CLI)
+    elif not os.access(full, os.X_OK):
+        problems.append("content/bin/%s is not executable (chmod +x)" % CLI)
+    for tree in ("content", "seed"):
+        for dirpath, dirnames, filenames in os.walk(os.path.join(REPO_ROOT, tree)):
+            for d in dirnames:
+                if d == "__pycache__":
+                    problems.append("%s/ — bytecode would be installed; delete it" %
+                                    os.path.relpath(os.path.join(dirpath, d), REPO_ROOT))
+            for f in filenames:
+                if f.endswith((".pyc", ".pyo")):
+                    problems.append("%s — bytecode would be installed" % os.path.relpath(
+                        os.path.join(dirpath, f), REPO_ROOT))
+    report.check("executables   the program is executable; no bytecode ships", problems)
+
+
+def run_tests(report):
+    tests_dir = os.path.join(REPO_ROOT, "tests")
+    if not os.path.isdir(tests_dir):
+        report.check("tests         the unittest suite passes", ["tests/ is missing"])
+        return
+    env = dict(os.environ)
+    for k in ("RASA_PROJECT_ROOT", "RASA_ACTOR", "RASA_TODAY", "RASA_NOW"):
+        env.pop(k, None)
+    proc = subprocess.run([sys.executable or "python3", "-B", "-m", "unittest", "discover",
+                           "-s", "tests", "-t", "."], cwd=REPO_ROOT, capture_output=True,
+                          text=True, env=env, timeout=900)
+    tail = (proc.stderr or proc.stdout or "").strip().split("\n")
+    summary = next((l for l in reversed(tail) if l.startswith("Ran ")), "")
+    skipped = next((l for l in reversed(tail) if "skipped" in l), "")
+    if proc.returncode != 0:
+        fails = [l for l in tail if l.startswith(("FAIL:", "ERROR:"))] or tail[-5:]
+        report.check("tests         the unittest suite passes", fails, note=summary)
+    else:
+        report.check("tests         the unittest suite passes", [],
+                     note=(summary + (" " + skipped if skipped else "")).strip())
+
+
+# ── the report ──────────────────────────────────────────────────────────────
+
+MAX_SHOWN = 20
+
+
+class Report(object):
+    def __init__(self, quiet=False):
+        self.rows = []
+        self.problems = 0
+        self.quiet = quiet
+
+    def check(self, name, failures, note=None, skipped=False):
+        status = "SKIP" if skipped else ("FAIL" if failures else "ok")
+        if failures and not skipped:
+            self.problems += len(failures)
+        self.rows.append((status, name, list(failures), note))
+
+    def emit(self):
+        print("bin/check-manifest — release gate for %s" % os.path.basename(REPO_ROOT))
+        print()
+        for status, name, failures, note in self.rows:
+            line = "  %-4s %s" % (status, name)
+            if note:
+                line += "  — %s" % note
+            print(line)
+            if failures and not self.quiet:
+                for failure in failures[:MAX_SHOWN]:
+                    print("         x %s" % failure)
+                if len(failures) > MAX_SHOWN:
+                    print("         … and %d more" % (len(failures) - MAX_SHOWN))
+        print()
+        if self.problems:
+            print("FAIL %d problem(s). This Element is not shippable." % self.problems)
+        else:
+            print("OK   every check passed. Shippable.")
+        return 1 if self.problems else 0
+
+
+def main():
+    quiet = "--quiet" in sys.argv[1:]
+    try:
+        with open(MANIFEST_PATH) as handle:
+            manifest = json.load(handle)
+    except (OSError, ValueError) as exc:
+        print("ERROR: could not read rasa.json: %s" % exc, file=sys.stderr)
+        return 2
+    report = Report(quiet=quiet)
+    paths, inventory_source = repo_inventory()
+    entries = []
+    for section in ("element", "seed"):
+        for index, entry in enumerate((manifest.get(section) or {}).get("files", []) or []):
+            if isinstance(entry, dict):
+                entries.append((section, index, entry))
+
+    # 1. coverage
+    froms = set(str(e.get("from")).rstrip("/") for _, _, e in entries)
+
+    def covered(path):
+        parts = path.split("/")
+        return any("/".join(parts[:i]) in froms for i in range(1, len(parts) + 1))
+    shipped = [p for p in paths if p.startswith(("content/", "seed/"))]
+    report.check("coverage      every content/ + seed/ file is registered",
+                 ["%s — registered nowhere in rasa.json" % p for p in shipped if not covered(p)],
+                 note="%d shipped files; inventory: %s" % (len(shipped), inventory_source))
+
+    # 2. dangling
+    dangling, element_root = [], os.path.realpath(REPO_ROOT)
+    for section, index, entry in entries:
+        raw = str(entry.get("from"))
+        full = os.path.realpath(os.path.join(REPO_ROOT, raw))
+        if os.path.isabs(raw) or not (full == element_root or full.startswith(element_root + os.sep)):
+            dangling.append("%s.files[%d] `from` escapes the Element: %s" % (section, index, raw))
+        elif not os.path.exists(full):
+            dangling.append("%s.files[%d] `from` does not exist: %s" % (section, index, raw))
+    report.check("dangling      every rasa.json `from` exists, inside the Element", dangling)
+
+    # 3. schema
+    inline = inline_schema_checks(manifest)
+    ok, detail = run_canonical_validator()
+    if ok is False:
+        inline = inline + ["canonical validator: %s" % detail.replace("\n", " | ")]
+        note = "canonical validator ran"
+    elif ok is True:
+        note = "canonical validator PASS + inline checks"
+    else:
+        note = "inline checks only — %s" % detail
+    report.check("schema        rasa.json validates", inline, note=note)
+
+    # 4. policy
+    pol = []
+    for section, index, entry in entries:
+        p = entry.get("policy")
+        if p not in POLICIES:
+            pol.append("%s.files[%d]: policy %r is not canon §7" % (section, index, p))
+        elif p not in SECTION_POLICIES[section]:
+            pol.append("%s.files[%d]: policy %r is not legal in %s" % (section, index, p, section))
+    report.check("policy        every policy is canon §7 and legal for its section", pol)
+
+    # 5. destinations
+    dest, seen = [], {}
+    for section, index, entry in entries:
+        to = entry.get("to")
+        where = "%s.files[%d]" % (section, index)
+        if not isinstance(to, str) or not to:
+            dest.append("%s: `to` is missing" % where)
+            continue
+        if os.path.isabs(to) or to.startswith("~") or ".." in to.split("/"):
+            dest.append("%s: `to` escapes the target: %s" % (where, to))
+        key = to.rstrip("/")
+        if key in seen:
+            dest.append("%s: `to` collides with %s (%s)" % (where, seen[key], to))
+        seen[key] = where
+    report.check("destinations  every `to` is relative, ..-free and unique", dest)
+
+    # 6. from-kind
+    kinds = []
+    for section, index, entry in entries:
+        full = os.path.join(REPO_ROOT, str(entry.get("from")))
+        if not os.path.exists(full):
+            continue
+        is_dir_policy = entry.get("policy") in DIRECTORY_POLICIES
+        if is_dir_policy != os.path.isdir(full):
+            kinds.append("%s.files[%d]: policy %s does not fit %s"
+                         % (section, index, entry.get("policy"), entry.get("from")))
+    report.check("from-kind     each `from`'s kind matches its policy", kinds)
+
+    # 7. versions
+    declared = manifest.get("version")
+    vp = []
+    vf = (read_text("VERSION") or "").strip() or None
+    m = re.search(r"^##[ \t]+v?(\S+)", read_text("CHANGELOG.md") or "", re.M)
+    cl = m.group(1) if m else None
+    rm = re.findall(r"^\s*[-*]?\s*\*\*Version:\*\*\s+v?(\S+)\s*$", read_text("README.md") or "", re.M)
+    rv = rm[0] if len(rm) == 1 else None
+    pm = re.search(r'^VERSION = "([^"]+)"', read_text(PACKAGE + "/__init__.py") or "", re.M)
+    pv = pm.group(1) if pm else None
+    for label, value in (("VERSION", vf), ("the top CHANGELOG.md heading", cl),
+                         ("README.md's single `**Version:**` line", rv),
+                         ("%s/__init__.py VERSION" % PACKAGE, pv)):
+        if value is None:
+            vp.append("could not read a version from %s" % label)
+        elif value != declared:
+            vp.append("%s says %s; rasa.json#version says %s" % (label, value, declared))
+    report.check("versions      VERSION == rasa.json == CHANGELOG == README == package", vp,
+                 note="rasa.json#version = %s" % declared)
+
+    # 8. vocabulary
+    vh, va = scan(paths, VOCABULARY)
+    report.check("vocabulary    no canon §8 forbidden term", ["%s:%d  %s  |  %s" % h for h in vh],
+                 note="%d allowed by ALLOWLIST" % len(va))
+
+    boundary_checks(report, paths)          # 9-11
+    check_executables(report)               # 12
+    if "--no-tests" in sys.argv[1:]:        # 13
+        report.check("tests         the unittest suite passes", [], skipped=True,
+                     note="--no-tests given")
+    else:
+        run_tests(report)
+    return report.emit()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

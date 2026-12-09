@@ -1,0 +1,30 @@
+# apple-bridge gate — this project's judgement
+
+`rasa.module.apple-bridge` reads this Mac's Messages, Mail, Calendar and
+Contacts into records, and sends or writes only what the owner approves.
+`apple-bridge/config.json` is the machine half (which sources are on, which
+accounts and calendars are allowlisted). This file is the human half. The
+tools never read it; the assistant does, before every request.
+
+## Who the owner is
+
+<!-- The person whose Mac this is, and the only one who approves actions.
+     Approvals happen at their terminal (`apple-bridge approve ACT-nnnn`). -->
+
+## What may be read
+
+<!-- Which sources are on, and why. Whose conversations may be kept as
+     records, with what consent, and for how long. Anything that must
+     never be imported (a work account, a person, a calendar). -->
+
+## What the assistant may request
+
+<!-- e.g. "draft replies and request sends to family threads only";
+     "never request mail from the work account"; "calendar holds only in
+     the Personal calendar". A request is not a send — the owner still
+     approves each one — but requests the gate rules out are not made. -->
+
+## Unknown outcomes
+
+<!-- What to do when a send comes back unknown: who checks the app, and
+     how it is resolved. The bridge never sends it again by itself. -->

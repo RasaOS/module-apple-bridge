@@ -1,0 +1,113 @@
+{
+  "$schema": "https://rasa-os.github.io/schema/rasa.schema.v1.json",
+  "contract_version": "1.3.0",
+  "name": "rasa.module.apple-bridge",
+  "version": "0.1.0",
+  "kind": "module",
+  "aliases": [
+    "module-apple-bridge"
+  ],
+  "description": "The bridge between one Mac's own Apple data and a RasaOS project. It READS Messages (chat.db), Mail (the Envelope Index and .emlx files), Calendar (the Calendar database) and Contacts (every AddressBook .abcddb) — each opened read-only, never written — and hands what it finds to the record modules that already own those records: texts and email into rasa.module.messages, events into rasa.module.schedule, contact cards into rasa.module.crm, through their own importers so their validation and dedupe apply. It PERFORMS Apple actions — sending a drafted text through Messages, sending a drafted email through Mail, creating an event in Calendar — only as owner-approved actions: requested by anyone, approved by the owner at an interactive terminal with the action's code typed back, bound to a payload digest, claimed on disk before the send starts, and never performed twice; a timeout or unexplained error is an unknown outcome only the owner settles. Every source starts off and every send/write allowlist starts empty. Values reach AppleScript only as arguments. Pure Python 3 standard library; macOS only; osascript is the only process it starts and it opens no network connection.",
+  "source": {
+    "repo": "https://github.com/RasaOS/module-apple-bridge",
+    "branch": "main"
+  },
+  "tier": "Pro",
+  "capabilities": [
+    "apple-bridge.messages-read",
+    "apple-bridge.messages-watch",
+    "apple-bridge.messages-send",
+    "apple-bridge.mail-read",
+    "apple-bridge.mail-send",
+    "apple-bridge.calendar-read",
+    "apple-bridge.calendar-write",
+    "apple-bridge.contacts-read",
+    "apple-bridge.approved-actions",
+    "apple-bridge.doctor"
+  ],
+  "permissions": [
+    "fs:read",
+    "fs:write",
+    "shell:exec"
+  ],
+  "requires": {
+    "parent_kind": [
+      "domain",
+      "tenant"
+    ]
+  },
+  "rasa": {
+    "role": "L1-mountable-capability",
+    "shape_pattern": "toolkit",
+    "platform": "macos",
+    "note": "v0.1.0 is NEW (owner ask 2026-12-09: 'can we turn the sync-bridge connection with apple based databases and services into its own rasa module anyone can utilize'). Generalized from a private Mac assistant's Apple layer and rewritten in Python stdlib to match the records-family modules it feeds. The bridge owns only the read adapters, the Messages watcher, the action ledger and the send/write actions; records belong to rasa.module.messages (texts via `messages log --external-id chatdb:<guid>`, mail via `messages import *.eml`), rasa.module.schedule (`schedule import *.ics --update`, matched by UID) and rasa.module.crm (`crm import *.vcf`). Those are SOFT references — resolved when installed, a clear refusal naming the module when not — never requires.elements[]: rasa.module.messages stays 'record and draft, never send', and sending lives here, behind owner approval. Invariants AB-01..AB-10 are in content/apple-bridge-rules.md and proven by tests on fixture databases only. A local-machine southbound bridge; it is not a canon SA-031 Connection (that task is REST/MCP through the kernel) and claims nothing about it.",
+    "identity": {
+      "one_liner": "the RasaOS module that bridges a Mac's own Apple data and apps",
+      "role": "module",
+      "subject": "Messages, Mail, Calendar and Contacts on macOS — read into records, acted on only with the owner's approval",
+      "goal": "let any project keep a Mac's conversations, calendar and contacts as records it owns, and act through Apple's apps without ever acting unapproved"
+    }
+  },
+  "element": {
+    "description": "Element-owned files mirrored into the install target per canon ELEMENT_CONTRACT.md §7. Refreshed on every Element upgrade, so nothing here holds project state. The gate, the config and the action ledger are project-owned (see seed.files).",
+    "files": [
+      {
+        "from": "content/apple-bridge-rules.md",
+        "to": ".claude/apple-bridge-rules.md",
+        "policy": "file-replace",
+        "note": "The law: what the bridge owns, read-only Apple databases, the approval/claim/never-resend lifecycle, fail-closed allowlists, argv-only AppleScript, per-binary permissions, privacy. Every rule tagged with its invariant (AB-01..AB-10) or 'judgement'."
+      },
+      {
+        "from": "content/skills/",
+        "to": ".claude/skills/",
+        "policy": "directory-mirror",
+        "note": "The /apple-bridge skill: sync, doctor, and request (never approve) sends and writes."
+      },
+      {
+        "from": "content/bin/",
+        "to": ".claude/bin/",
+        "policy": "directory-mirror",
+        "note": "The program (apple-bridge) and its package rasa_apple_bridge/. Pure standard library; osascript is the only process; no network. Overlays .claude/bin/ without deleting other modules' programs."
+      },
+      {
+        "from": "content/README.md",
+        "to": "content/README.md",
+        "policy": "opt-in",
+        "note": "What this module ships and where each file lands. Author-time; not installed."
+      }
+    ]
+  },
+  "seed": {
+    "description": "One-time, project-owned files copied at install only (skip-if-exists / init-only-with-sha), per canon ELEMENT_CONTRACT.md §7. They belong to the project the moment they land and are never overwritten by an Element upgrade.",
+    "files": [
+      {
+        "from": "seed/apple-bridge-gate.md.template",
+        "to": ".claude/apple-bridge-gate.md",
+        "policy": "skip-if-exists",
+        "note": "The judgement half: who the owner is, what may be read about whom, what the assistant may request, how unknown outcomes are settled."
+      },
+      {
+        "from": "seed/apple-bridge/config.json.template",
+        "to": "apple-bridge/config.json",
+        "policy": "skip-if-exists",
+        "note": "The machine half: every source off, every send/write allowlist empty (fail closed), the Apple database paths, the watcher's interval/backoff/backlog cap."
+      },
+      {
+        "from": "seed/apple-bridge/launchd.plist.example",
+        "to": "apple-bridge/launchd.plist.example",
+        "policy": "skip-if-exists",
+        "note": "A launchd agent for `apple-bridge watch`, with the per-binary Full Disk Access / Automation grant explained. An example: nothing loads it."
+      },
+      {
+        "from": "seed/rasa.lock.json.template",
+        "to": ".claude/rasa.lock.json",
+        "policy": "init-only-with-sha",
+        "note": "Stamped with the Element HEAD SHA at init; written only when absent. When co-installed under a parent that stamps its own lockfile, the parent's is authoritative (single-writer-per-path, Lock L-004)."
+      }
+    ]
+  },
+  "scaffold": {
+    "description": "bin/init does not implement scaffold.directories; apple-bridge/ is created by its seed files and by the tool on first write.",
+    "directories": []
+  }
+}
